@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PasskeyRouter</string>
+    <string name="xposed_description">将小米 HyperOS Passkey 认证重定向至自定义密码管理工具</string>
+</resources>

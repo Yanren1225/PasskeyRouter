@@ -1,0 +1,6 @@
+-dontwarn de.robv.android.xposed.**
+-keep class ren.imyan.passkeyrouter.MainHook { *; }
+-keepclassmembers class ren.imyan.passkeyrouter.MainHook { *; }
+-keep class ren.imyan.passkeyrouter.RouterConfig { *; }
+-keepclassmembers class ren.imyan.passkeyrouter.RouterConfig { *; }
+-keep class ren.imyan.passkeyrouter.RouterConfig$* { *; }
