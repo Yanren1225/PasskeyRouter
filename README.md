@@ -43,7 +43,7 @@
    | `com.google.android.gms` | 放宽跨设备认证的系统 Provider 限制，将目标服务注入 `allowedProviders` |
    | `com.xiaomi.scanner` | 拦截 `FIDO:/` 扫码意图并路由至 GMS `QRBounceActivity` |
    | `com.android.camera` | 拦截系统相机扫码的 `FIDO:/` 意图并路由至 GMS `QRBounceActivity` |
-   | `com.android.credentialmanager` | 记录凭据管理器 UI 诊断日志，便于排查界面流转问题 |
+   | `com.android.credentialmanager` | 适配 HyperOS 凭据选择器：目标密码管理器锁定时自动拉起解锁并把凭据结果回传给系统 |
 
 3. **重启设备**使 `system_server` 及相关进程加载模块。
    > 仅在**首次启用**或**更新模块 APK 版本**时需要重启；之后在设置页中切换目标应用或开关重定向均实时生效，无需重启。
@@ -62,7 +62,7 @@
 3. **`com.xiaomi.scanner` & `com.android.camera`**
    - 拦截 `FIDO:/` 与 `fido:` URI 意图，统一改写为 `ACTION_VIEW` 并导向 `com.google.android.gms/.fido.authenticator.ui.QRBounceActivity`，防止进入小米自带密码流程。
 4. **`com.android.credentialmanager`**
-   - 监听 `Activity.onCreate`，输出当前 Activity、Action 与 Extras 键名用于排查问题。
+   - 监听 `CredentialSelectorActivity`。当目标密码管理器处于锁定状态、系统只返回一个 `AuthenticationEntry` 时（HyperOS OS4.0 原生 UI 会把它判为非法状态并立即以 `cancelCode=3` 结束会话），模块使用框架为认证条目准备的 fill-in intent（携带 `BEGIN_GET_CREDENTIAL_REQUEST`）直接拉起该提供方的解锁界面；解锁完成后把 `BEGIN_GET_CREDENTIAL_RESPONSE` 封装为 `UserSelectionDialogResult` 回传 system_server，由系统用解锁后的 Passkey 列表重新拉起选择器。解锁期间同时拦截 `sendCancellationCode` 与选择器的提前 `finish()`。
 
 ## 网络与代理注意事项
 

@@ -8,6 +8,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.os.ResultReceiver
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XSharedPreferences
@@ -28,21 +31,24 @@ class MainHook : IXposedHookLoadPackage {
 
     private val prefsLock = Any()
 
-    @Volatile
-    private var lastCredManOnlyAuthActions: Boolean = false
+    // Covers a slow manual unlock (master password / biometrics / 2FA).
+    private val autoUnlockTimeoutMs = 300_000L
 
     @Volatile
     private var autoUnlockInFlight: Boolean = false
 
     @Volatile
+    private var autoUnlockResultForwarded: Boolean = false
+
+    @Volatile
     private var autoUnlockStartedAtMs: Long = 0L
 
     @Volatile
-    private var latestBeginGetRequest: android.os.Parcelable? = null
+    private var pendingUnlockAuth: AuthEntryInfo? = null
 
     private fun isAutoUnlockActive(): Boolean {
         if (!autoUnlockInFlight) return false
-        if (System.currentTimeMillis() - autoUnlockStartedAtMs > 30_000L) {
+        if (System.currentTimeMillis() - autoUnlockStartedAtMs > autoUnlockTimeoutMs) {
             autoUnlockInFlight = false
             return false
         }
@@ -188,66 +194,6 @@ class MainHook : IXposedHookLoadPackage {
                 }
             })
         }
-
-        val providerGetSessionCls = XposedHelpers.findClassIfExists(
-            "com.android.server.credentials.ProviderGetSession",
-            cl
-        )
-        if (providerGetSessionCls != null) {
-            XposedBridge.hookAllConstructors(providerGetSessionCls, object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val req = runCatching {
-                        XposedHelpers.getObjectField(param.thisObject, "mProviderRequest") as? android.os.Parcelable
-                    }.getOrNull()
-                        ?: param.args?.firstOrNull {
-                            it != null && it.javaClass.name == "android.service.credentials.BeginGetCredentialRequest"
-                        } as? android.os.Parcelable
-                    if (req != null && req.javaClass.name == "android.service.credentials.BeginGetCredentialRequest") {
-                        latestBeginGetRequest = req
-                        log("Captured BeginGetCredentialRequest from ProviderGetSession")
-                    }
-                }
-            })
-            log("Hooked ProviderGetSession constructors for BeginGetCredentialRequest")
-        }
-
-        // Attach captured BeginGetCredentialRequest to CredentialSelectorActivity intent
-        val credManUiCls = XposedHelpers.findClassIfExists(
-            "com.android.server.credentials.CredentialManagerUi",
-            cl
-        )
-        if (credManUiCls != null) {
-            XposedBridge.hookAllMethods(credManUiCls, "createPendingIntent", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val beginReq = latestBeginGetRequest ?: return
-                    param.args?.forEach { arg ->
-                        if (arg is Intent) {
-                            arg.putExtra("android.service.credentials.extra.BEGIN_GET_CREDENTIAL_REQUEST", beginReq)
-                            log("Injected BEGIN_GET_CREDENTIAL_REQUEST into CredentialManagerUi.createPendingIntent")
-                        }
-                    }
-                }
-            })
-        }
-        val intentFactoryCls = XposedHelpers.findClassIfExists(
-            "android.credentials.selection.IntentFactory",
-            cl
-        )
-        if (intentFactoryCls != null) {
-            listOf("createCredentialSelectorIntent", "createCredentialSelectorIntentForCredMan").forEach { name ->
-                val hooked = XposedBridge.hookAllMethods(intentFactoryCls, name, object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val intent = param.result as? Intent ?: return
-                        val beginReq = latestBeginGetRequest ?: return
-                        intent.putExtra("android.service.credentials.extra.BEGIN_GET_CREDENTIAL_REQUEST", beginReq)
-                        log("Injected BEGIN_GET_CREDENTIAL_REQUEST into $name intent (extras=${intent.extras?.keySet()})")
-                    }
-                })
-                if (hooked.isNotEmpty()) {
-                    log("Hooked IntentFactory.$name (${hooked.size} overloads)")
-                }
-            }
-        }
     }
 
     /**
@@ -358,7 +304,11 @@ class MainHook : IXposedHookLoadPackage {
     }
 
     /**
-     * 层 4：MiuiCredentialManager UI 诊断日志
+     * 层 4：MiuiCredentialManager UI 适配
+     * HyperOS OS4.0 的凭据选择器无法处理只有 AuthenticationEntry（提供方已锁定）的状态。
+     * 模块用框架为该认证条目准备的 fillInIntent 直接拉起提供方解锁界面，再把
+     * BEGIN_GET_CREDENTIAL_RESPONSE 通过 UserSelectionDialogResult 回传给 system_server，
+     * 让系统用解锁后的凭据列表重新拉起选择器。
      */
     private fun hookCredManUi(cl: ClassLoader) {
         log("Hooking MiuiCredentialManager UI...")
@@ -371,110 +321,84 @@ class MainHook : IXposedHookLoadPackage {
                     val intent = act.intent ?: return
                     val keys = intent.extras?.keySet()?.joinToString(",")
                     log("CredMan UI Activity=${act.javaClass.name}, action=${intent.action}, extras=[$keys]")
+                    if (act.javaClass.name != "com.android.credentialmanager.CredentialSelectorActivity") return
+
                     val enabledStats = logProviderDataList(intent, "android.credentials.selection.extra.ENABLED_PROVIDER_DATA_LIST", "ENABLED")
                     logProviderDataList(intent, "android.credentials.selection.extra.DISABLED_PROVIDER_DATA_LIST", "DISABLED")
-                    lastCredManOnlyAuthActions = enabledStats.creds == 0 && enabledStats.auths > 0
-                    if (lastCredManOnlyAuthActions) {
-                        log("CredMan UI detected locked/auth-only provider (creds=0, auths=${enabledStats.auths})")
-                        val isFreshLaunch = param.args?.firstOrNull() == null
-                        val authIntent = enabledStats.firstAuthPendingIntent
-                        if (isFreshLaunch && authIntent != null && act.javaClass.name == "com.android.credentialmanager.CredentialSelectorActivity") {
-                            log("CredMan UI scheduling locked provider unlock PendingIntent: $authIntent")
-                            autoUnlockInFlight = true
-                            autoUnlockStartedAtMs = System.currentTimeMillis()
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                runCatching {
-                                    val optionsBundle = if (Build.VERSION.SDK_INT >= 34) {
-                                        android.app.ActivityOptions.makeBasic().apply {
-                                            // MODE_BACKGROUND_ACTIVITY_START_ALLOWED (1)
-                                            setPendingIntentBackgroundActivityStartMode(1)
-                                        }.toBundle()
-                                    } else {
-                                        null
-                                    }
-                                    val fillInIntent = buildUnlockFillInIntent(act.intent)
-                                    act.startIntentSenderForResult(
-                                        authIntent.intentSender,
-                                        REQ_CODE_AUTO_UNLOCK,
-                                        fillInIntent,
-                                        0,
-                                        0,
-                                        0,
-                                        optionsBundle
-                                    )
-                                    log("CredMan UI unlock startIntentSenderForResult() succeeded (posted, fillIn=${fillInIntent.extras?.keySet()})")
-                                }.onFailure { err ->
-                                    autoUnlockInFlight = false
-                                    log("CredMan UI unlock startIntentSenderForResult() failed: ${err.message}")
-                                }
+                    if (enabledStats.creds != 0 || enabledStats.auths <= 0) return
+
+                    log("CredMan UI detected locked/auth-only provider (creds=0, auths=${enabledStats.auths})")
+                    val isFreshLaunch = param.args?.firstOrNull() == null
+                    val auth = enabledStats.firstAuth
+                    if (!isFreshLaunch || auth == null || auth.pendingIntent == null) {
+                        log("CredMan UI skipped auto-unlock: fresh=$isFreshLaunch, hasPendingIntent=${auth?.pendingIntent != null}")
+                        return
+                    }
+
+                    pendingUnlockAuth = auth
+                    autoUnlockInFlight = true
+                    autoUnlockStartedAtMs = System.currentTimeMillis()
+                    log(
+                        "CredMan UI scheduling locked provider unlock: provider=${auth.providerId}, " +
+                            "entryKey=${auth.entryKey}, subkey=${auth.entrySubkey}, " +
+                            "fillIn=[${auth.fillInIntent?.extras?.keySet()?.joinToString(",")}]"
+                    )
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        runCatching {
+                            val optionsBundle = if (Build.VERSION.SDK_INT >= 34) {
+                                android.app.ActivityOptions.makeBasic().apply {
+                                    // MODE_BACKGROUND_ACTIVITY_START_ALLOWED (1)
+                                    setPendingIntentBackgroundActivityStartMode(1)
+                                }.toBundle()
+                            } else {
+                                null
                             }
-                        } else {
-                            log("CredMan UI skipped auto-unlock: fresh=$isFreshLaunch, hasIntent=${authIntent != null}, act=${act.javaClass.name}")
+                            // Use the fill-in intent the framework prepared for this auth entry. It carries
+                            // BEGIN_GET_CREDENTIAL_REQUEST, which Bitwarden needs after unlock to produce
+                            // its credential list (and therefore a BEGIN_GET_CREDENTIAL_RESPONSE).
+                            val fillInIntent = auth.fillInIntent?.let { Intent(it) } ?: Intent()
+                            act.startIntentSenderForResult(
+                                auth.pendingIntent.intentSender,
+                                REQ_CODE_AUTO_UNLOCK,
+                                fillInIntent,
+                                0,
+                                0,
+                                0,
+                                optionsBundle
+                            )
+                            log("CredMan UI unlock startIntentSenderForResult() succeeded (posted, fillIn=[${fillInIntent.extras?.keySet()?.joinToString(",")}])")
+                        }.onFailure { err ->
+                            autoUnlockInFlight = false
+                            pendingUnlockAuth = null
+                            log("CredMan UI unlock startIntentSenderForResult() failed: ${err.message}")
                         }
                     }
                 }
             }
         )
 
-        val screenStateClass = XposedHelpers.findClassIfExists(
-            "com.android.credentialmanager.getflow.GetScreenState",
-            cl
-        )
-        val allSignInOptions = screenStateClass?.let { cls ->
-            runCatching {
-                @Suppress("UNCHECKED_CAST")
-                java.lang.Enum.valueOf(cls as Class<out Enum<*>>, "ALL_SIGN_IN_OPTIONS")
-            }.getOrNull()
-        }
-
-        if (allSignInOptions != null) {
-            listOf(
-                "com.android.credentialmanager.getflow.GetModelKt",
-                "com.android.credentialmanager.getflow.GetMiCredentialComponentsKt",
-                "com.android.credentialmanager.getflow.GetCredentialComponentsKt"
-            ).forEach { targetClsName ->
-                val cls = XposedHelpers.findClassIfExists(targetClsName, cl) ?: return@forEach
-                val hooked = XposedBridge.hookAllMethods(
-                    cls,
-                    "toGetScreenState",
-                    object : XC_MethodHook() {
-                        override fun afterHookedMethod(param: MethodHookParam) {
-                            val current = param.result?.toString()
-                            if (lastCredManOnlyAuthActions && current == "PRIMARY_SELECTION") {
-                                log("Override $targetClsName.toGetScreenState: PRIMARY_SELECTION -> ALL_SIGN_IN_OPTIONS (auth-only)")
-                                param.result = allSignInOptions
-                            }
-                        }
-                    }
-                )
-                if (hooked.isNotEmpty()) {
-                    log("Hooked $targetClsName.toGetScreenState (${hooked.size} overloads)")
-                }
-            }
-        } else {
-            log("GetScreenState.ALL_SIGN_IN_OPTIONS not found")
-        }
-
-        // Prevent MiuiCredentialManager from cancelling & closing the selector while Bitwarden unlock is running
-        val repoClass = XposedHelpers.findClassIfExists(
+        // Prevent MiuiCredentialManager from cancelling & closing the selector while Bitwarden unlock is running.
+        // sendCancellationCode lives on the Kotlin companion object (CredentialManagerRepo$Companion), not
+        // on CredentialManagerRepo itself.
+        listOf(
             "com.android.credentialmanager.CredentialManagerRepo",
-            cl
-        )
-        if (repoClass != null) {
+            "com.android.credentialmanager.CredentialManagerRepo\$Companion"
+        ).forEach { className ->
+            val repoClass = XposedHelpers.findClassIfExists(className, cl) ?: return@forEach
             val hooked = XposedBridge.hookAllMethods(
                 repoClass,
                 "sendCancellationCode",
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (isAutoUnlockActive()) {
-                            log("Suppressing CredentialManagerRepo.sendCancellationCode(${param.args?.firstOrNull()}) while unlock is in flight")
+                        if (isAutoUnlockActive() || autoUnlockResultForwarded) {
+                            log("Suppressing ${repoClass.name}.sendCancellationCode(${param.args?.firstOrNull()}) while unlock is in flight")
                             param.result = null
                         }
                     }
                 }
             )
             if (hooked.isNotEmpty()) {
-                log("Hooked CredentialManagerRepo.sendCancellationCode (${hooked.size} overloads)")
+                log("Hooked ${repoClass.name}.sendCancellationCode (${hooked.size} overloads)")
             }
         }
 
@@ -494,6 +418,20 @@ class MainHook : IXposedHookLoadPackage {
 
         XposedBridge.hookAllMethods(
             Activity::class.java,
+            "onDestroy",
+            object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val act = param.thisObject as? Activity ?: return
+                    if (act.javaClass.name == "com.android.credentialmanager.CredentialSelectorActivity" && autoUnlockResultForwarded) {
+                        autoUnlockResultForwarded = false
+                        log("CredMan UI selector destroyed; unlock hand-off finished")
+                    }
+                }
+            }
+        )
+
+        XposedBridge.hookAllMethods(
+            Activity::class.java,
             "onActivityResult",
             object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
@@ -504,26 +442,81 @@ class MainHook : IXposedHookLoadPackage {
                     val resultCode = param.args?.getOrNull(1) as? Int ?: 0
                     val data = param.args?.getOrNull(2) as? Intent
                     autoUnlockInFlight = false
-                    val keys = data?.extras?.keySet()?.joinToString(",")
-                    log("CredMan UI auto-unlock onActivityResult: resultCode=$resultCode, extras=[$keys]")
-                    // Let CredentialSelectorActivity close cleanly after returning from Bitwarden unlock
-                    // so the user lands back on the calling app (e.g. Discord) instead of Bitwarden.
-                    runCatching {
-                        val rr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            act.intent?.getParcelableExtra("android.credentials.selection.extra.RESULT_RECEIVER", android.os.ResultReceiver::class.java)
-                        } else {
-                            @Suppress("DEPRECATION")
-                            act.intent?.getParcelableExtra<android.os.ResultReceiver>("android.credentials.selection.extra.RESULT_RECEIVER")
-                        }
-                        if (rr != null && resultCode == Activity.RESULT_OK) {
-                            // Cancel code 3 (UI aborted) or let user tap once; either way return to caller app cleanly
-                            log("CredMan UI auto-unlock succeeded; finishing selector to return to caller")
-                        }
+                    val dataKeys = data?.extras?.keySet()?.joinToString(",")
+                    log("CredMan UI auto-unlock onActivityResult: resultCode=$resultCode, dataKeys=[$dataKeys]")
+                    if (autoUnlockResultForwarded) {
+                        act.finish()
+                        return
                     }
+                    val forwarded = runCatching { forwardUnlockResult(act, resultCode, data) }
+                        .onFailure { log("CredMan UI forwardUnlockResult failed: ${it.message}") }
+                        .getOrDefault(false)
+                    autoUnlockResultForwarded = true
+                    pendingUnlockAuth = null
+                    // Return the provider's PendingIntent result to system_server as if the stock
+                    // selector ViewModel had launched the provider UI. system_server will then
+                    // re-launch the selector with the unlocked credential entries.
+                    log("CredMan UI unlock result forwarded=$forwarded; finishing selector")
                     act.finish()
                 }
             }
         )
+    }
+
+    private fun forwardUnlockResult(act: Activity, resultCode: Int, data: Intent?): Boolean {
+        val auth = pendingUnlockAuth ?: run {
+            log("forwardUnlockResult: no selected auth entry captured")
+            return false
+        }
+        val providerId = auth.providerId ?: return false
+        val entryKey = auth.entryKey ?: return false
+        val entrySubkey = auth.entrySubkey ?: return false
+        val selectorIntent = act.intent ?: return false
+        val requestInfo = selectorIntent.getParcelableExtra(
+            "android.credentials.selection.extra.REQUEST_INFO",
+            android.os.Parcelable::class.java
+        ) ?: return false
+        val token = XposedHelpers.callMethod(requestInfo, "getToken") as? IBinder ?: return false
+        val resultReceiver = selectorIntent.getParcelableExtra(
+            "android.credentials.selection.extra.RESULT_RECEIVER",
+            ResultReceiver::class.java
+        ) ?: return false
+        val finalReceiver = selectorIntent.getParcelableExtra(
+            "android.credentials.selection.extra.FINAL_RESPONSE_RECEIVER",
+            ResultReceiver::class.java
+        )
+
+        val cl = act.classLoader
+        val responseCls = XposedHelpers.findClass(
+            "android.credentials.selection.ProviderPendingIntentResponse",
+            cl
+        )
+        val response = XposedHelpers.findConstructorExact(
+            responseCls,
+            Integer.TYPE,
+            Intent::class.java
+        ).newInstance(resultCode, data)
+        val selectionCls = XposedHelpers.findClass(
+            "android.credentials.selection.UserSelectionDialogResult",
+            cl
+        )
+        val selection = XposedHelpers.findConstructorExact(
+            selectionCls,
+            IBinder::class.java,
+            String::class.java,
+            String::class.java,
+            String::class.java,
+            responseCls
+        ).newInstance(token, providerId, entryKey, entrySubkey, response)
+        val bundle = Bundle()
+        XposedHelpers.callStaticMethod(selectionCls, "addToBundle", selection, bundle)
+        if (finalReceiver != null) {
+            bundle.putParcelable("android.credentials.selection.extra.FINAL_RESPONSE_RECEIVER", finalReceiver)
+        }
+        // RESULT_CODE_DIALOG_COMPLETE_WITH_SELECTION (2) expected by CredentialManagerUi.mResultReceiver.
+        resultReceiver.send(2, bundle)
+        log("forwardUnlockResult: provider=$providerId entryKey=$entryKey subkey=$entrySubkey resultCode=$resultCode hasData=${data != null}")
+        return true
     }
 
     private fun resolveTargetMatcher(
@@ -631,7 +624,19 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private data class ProviderDataStats(val creds: Int, val auths: Int, val firstAuthPendingIntent: android.app.PendingIntent? = null)
+    private data class AuthEntryInfo(
+        val providerId: String?,
+        val entryKey: String?,
+        val entrySubkey: String?,
+        val pendingIntent: android.app.PendingIntent?,
+        val fillInIntent: Intent?
+    )
+
+    private data class ProviderDataStats(
+        val creds: Int,
+        val auths: Int,
+        val firstAuth: AuthEntryInfo? = null
+    )
 
     private fun logProviderDataList(intent: Intent, extraKey: String, label: String): ProviderDataStats {
         val list = runCatching {
@@ -652,17 +657,32 @@ class MainHook : IXposedHookLoadPackage {
         }
         var totalCreds = 0
         var totalAuths = 0
-        var firstAuthPi: android.app.PendingIntent? = null
+        var firstAuth: AuthEntryInfo? = null
         val summary = list.joinToString("; ") { item ->
             if (item == null) return@joinToString "null"
-            val comp = runCatching { XposedHelpers.callMethod(item, "getComponentName") }.getOrNull()
+            val providerId = runCatching {
+                XposedHelpers.callMethod(item, "getProviderFlattenedComponentName") as? String
+            }.getOrNull()
+            val comp = providerId ?: runCatching { XposedHelpers.callMethod(item, "getComponentName") }.getOrNull()
             val creds = runCatching { (XposedHelpers.callMethod(item, "getCredentialEntries") as? Collection<*>)?.size }.getOrNull() ?: 0
             val authEntries = runCatching { XposedHelpers.callMethod(item, "getAuthenticationEntries") as? Collection<*> }.getOrNull()
             val auths = authEntries?.size ?: 0
-            if (firstAuthPi == null && !authEntries.isNullOrEmpty()) {
+            if (firstAuth == null && !authEntries.isNullOrEmpty()) {
                 val firstEntry = authEntries.firstOrNull()
                 val slice = runCatching { XposedHelpers.callMethod(firstEntry, "getSlice") as? android.app.slice.Slice }.getOrNull()
-                firstAuthPi = slice?.items?.firstOrNull { it.format == android.app.slice.SliceItem.FORMAT_ACTION }?.action
+                val pendingIntent = slice?.items
+                    ?.firstOrNull { it.format == android.app.slice.SliceItem.FORMAT_ACTION }
+                    ?.action
+                val fillInIntent = runCatching {
+                    XposedHelpers.callMethod(firstEntry, "getFrameworkExtrasIntent") as? Intent
+                }.getOrNull()
+                val entryKey = runCatching {
+                    XposedHelpers.callMethod(firstEntry, "getKey") as? String
+                }.getOrNull()
+                val entrySubkey = runCatching {
+                    XposedHelpers.callMethod(firstEntry, "getSubkey") as? String
+                }.getOrNull()
+                firstAuth = AuthEntryInfo(providerId, entryKey, entrySubkey, pendingIntent, fillInIntent)
             }
             val actions = runCatching { (XposedHelpers.callMethod(item, "getActionChips") as? Collection<*>)?.size }.getOrNull()
             val hasRemote = runCatching { XposedHelpers.callMethod(item, "getRemoteEntry") != null }.getOrNull()
@@ -671,48 +691,6 @@ class MainHook : IXposedHookLoadPackage {
             "$comp(creds=$creds, auths=$auths, actions=$actions, remote=$hasRemote)"
         }
         log("CredMan UI $label providers (${list.size}): [$summary]")
-        return ProviderDataStats(totalCreds, totalAuths, firstAuthPi)
-    }
-
-    private fun buildUnlockFillInIntent(selectorIntent: Intent?): Intent {
-        val fillIn = Intent()
-        if (selectorIntent == null) return fillIn
-        val reqInfo = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                selectorIntent.getParcelableExtra("android.credentials.selection.extra.REQUEST_INFO", android.os.Parcelable::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                selectorIntent.getParcelableExtra<android.os.Parcelable>("android.credentials.selection.extra.REQUEST_INFO")
-            }
-        }.getOrNull() ?: return fillIn
-
-        // Pass the original GetCredentialRequest / BeginGetCredentialRequest if exposed by RequestInfo
-        val getReq = runCatching { XposedHelpers.callMethod(reqInfo, "getGetCredentialRequest") as? android.os.Parcelable }.getOrNull()
-        if (getReq != null) {
-            fillIn.putExtra("android.service.credentials.extra.GET_CREDENTIAL_REQUEST", getReq)
-        }
-        val beginGetReq = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                selectorIntent.getParcelableExtra("android.service.credentials.extra.BEGIN_GET_CREDENTIAL_REQUEST", android.os.Parcelable::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                selectorIntent.getParcelableExtra<android.os.Parcelable>("android.service.credentials.extra.BEGIN_GET_CREDENTIAL_REQUEST")
-            }
-        }.getOrNull()
-            ?: runCatching { XposedHelpers.callMethod(reqInfo, "getBeginGetCredentialRequest") as? android.os.Parcelable }.getOrNull()
-        if (beginGetReq != null) {
-            fillIn.putExtra("android.service.credentials.extra.BEGIN_GET_CREDENTIAL_REQUEST", beginGetReq)
-        }
-        val pkgName = runCatching { XposedHelpers.callMethod(reqInfo, "getPackageName") as? String }.getOrNull()
-        val reqMethods = runCatching {
-            reqInfo.javaClass.methods
-                .map { it.name }
-                .filter { it.startsWith("get") && it.contains("Req", ignoreCase = true) }
-                .distinct()
-                .sorted()
-                .joinToString(",")
-        }.getOrNull()
-        log("buildUnlockFillInIntent: pkg=$pkgName, getReq=${getReq != null}, beginGetReq=${beginGetReq != null}, reqMethods=[$reqMethods]")
-        return fillIn
+        return ProviderDataStats(totalCreds, totalAuths, firstAuth)
     }
 }
